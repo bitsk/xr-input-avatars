@@ -5,7 +5,9 @@ layout(push_constant) uniform View {vec4 fov;vec4 orientation;vec4 origin;vec4 m
 layout(location=0) in vec2 texture_uv;
 layout(location=1) in vec3 world_normal;
 layout(location=0) out vec4 colour;
+layout(location=2) in vec2 optical_edge;
 void main(){
+ if(any(lessThan(optical_edge,vec2(0)))||any(greaterThan(optical_edge,vec2(1))))discard;
  if(view.model_p.w>1.5){
   float r=length(texture_uv);if(r>1.)discard;
   vec3 tint=mix(vec3(.45,.55,.65),vec3(.12,.6,1.),view.controls.w);

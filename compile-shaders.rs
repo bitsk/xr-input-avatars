@@ -16,9 +16,20 @@ fn main() {
         let status = Command::new(&compiler)
             .args(["-V", "--target-env", "vulkan1.1", "-o"])
             .arg(output)
-            .arg(input)
+            .arg(&input)
             .status()
             .expect("run glslangValidator");
         assert!(status.success(), "shader compilation failed");
+        if name == "controller.vert" {
+            let output =
+                PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("controller.direct.spv");
+            let status = Command::new(&compiler)
+                .args(["-V", "--target-env", "vulkan1.1", "-DDIRECT_OPTICS=1", "-o"])
+                .arg(output)
+                .arg(&input)
+                .status()
+                .expect("compile direct controller optics");
+            assert!(status.success(), "direct optical shader compilation failed");
+        }
     }
 }

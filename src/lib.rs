@@ -109,6 +109,16 @@ fn source_model_rotation(directory: &Path) -> Result<xr::Quaternionf> {
     Ok(rotation)
 }
 
+/// Calibrated inverse RGB map borrowed for the lifetime of both model renderers.
+#[derive(Clone, Copy)]
+pub struct DirectOptics {
+    pub view: vk::ImageView,
+    pub sampler: vk::Sampler,
+}
+
+const BEAM_SEGMENTS: u32 = 24;
+const BEAM_VERTICES: u32 = 12 * BEAM_SEGMENTS;
+
 pub struct Model {
     gpu: Rc<Gpu>,
     vertices: Option<Buffer>,
@@ -122,8 +132,9 @@ pub struct Model {
     descriptor_pool: vk::DescriptorPool,
     descriptor: vk::DescriptorSet,
     layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    beam_pipeline: vk::Pipeline,
+    pipeline: [vk::Pipeline; 3],
+    beam_pipeline: [vk::Pipeline; 3],
+    optics: Option<DirectOptics>,
     upload_pool: vk::CommandPool,
     upload_fence: vk::Fence,
     modules: Vec<vk::ShaderModule>,
@@ -138,6 +149,7 @@ impl Model {
         pass: vk::RenderPass,
         directory: &Path,
         cache: &mut MeshCache,
+        optics: Option<DirectOptics>,
     ) -> Result<Self> {
         let source_rotation = source_model_rotation(directory)?;
         let mesh = cache.load(&directory.join("mesh.json"))?;
@@ -171,6 +183,7 @@ impl Model {
             directory.display().to_string(),
             source_rotation,
             true,
+            optics,
         )
     }
 
@@ -185,6 +198,7 @@ impl Model {
         directory: String,
         source_rotation: xr::Quaternionf,
         source_binding_present: bool,
+        optics: Option<DirectOptics>,
     ) -> Result<Self> {
         let mut m = Self {
             gpu,
@@ -199,11 +213,12 @@ impl Model {
             descriptor_pool: vk::DescriptorPool::null(),
             descriptor: vk::DescriptorSet::null(),
             layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
-            beam_pipeline: vk::Pipeline::null(),
+            pipeline: [vk::Pipeline::null(); 3],
+            beam_pipeline: [vk::Pipeline::null(); 3],
             upload_pool: vk::CommandPool::null(),
             upload_fence: vk::Fence::null(),
             modules: Vec::new(),
+            optics,
             directory,
             source_rotation,
             source_binding_present,
@@ -223,24 +238,23 @@ impl Model {
             } else {
                 [0., 0.0008, 0.]
             };
-            let points = [
-                [near[0], near[1], 0.],
-                [-near[0], -near[1], 0.],
-                [-near[0], -near[1], -1.],
-                [near[0], near[1], -1.],
-            ];
-            for i in [0, 1, 2, 0, 2, 3] {
-                let p = points[i];
-                beam.push([
-                    p[0],
-                    p[1],
-                    p[2],
-                    0.,
-                    1.,
-                    0.,
-                    if i == 0 || i == 3 { 0. } else { 1. },
-                    -p[2],
-                ]);
+            // Subdivide along the aim ray so its panel projection can follow
+            // the lens curvature even when the tip is many metres away.
+            for segment in 0..BEAM_SEGMENTS {
+                let a = segment as f32 / BEAM_SEGMENTS as f32;
+                let b = (segment + 1) as f32 / BEAM_SEGMENTS as f32;
+                for (sign, t) in [(1., a), (-1., a), (-1., b), (1., a), (-1., b), (1., b)] {
+                    beam.push([
+                        sign * near[0],
+                        sign * near[1],
+                        -t,
+                        0.,
+                        1.,
+                        0.,
+                        (1. - sign) * 0.5,
+                        t,
+                    ]);
+                }
             }
         }
         // A separate quad at the measured ray endpoint becomes the hit reticle.
@@ -272,7 +286,11 @@ impl Model {
 
     /// Keep both grip feedback and aim rays available without vendor artwork.
     /// The neutral shape uses grip space; the ray still uses the separate aim pose.
-    fn generic_controller(gpu: Rc<Gpu>, pass: vk::RenderPass) -> Result<Self> {
+    fn generic_controller(
+        gpu: Rc<Gpu>,
+        pass: vk::RenderPass,
+        optics: Option<DirectOptics>,
+    ) -> Result<Self> {
         let mut vertices = Vec::new();
         for (center, radius) in [
             ([0., 0., 0.025], [0.022, 0.025, 0.065]),
@@ -320,6 +338,7 @@ impl Model {
                 w: 1.,
             },
             false,
+            optics,
         )
     }
 
@@ -339,6 +358,7 @@ impl Model {
                 w: 1.,
             },
             true,
+            None,
         )?;
         model.count = 0;
         Ok(model)
@@ -504,14 +524,24 @@ impl Model {
                     .max_lod(0.),
                 None,
             )?;
-            self.descriptor_layout = d.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+            let mut bindings = vec![
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            ];
+            if self.optics.is_some() {
+                bindings.push(
                     vk::DescriptorSetLayoutBinding::default()
-                        .binding(0)
+                        .binding(1)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                ]),
+                        .stage_flags(vk::ShaderStageFlags::VERTEX),
+                );
+            }
+            self.descriptor_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
             self.descriptor_pool = d.create_descriptor_pool(
@@ -519,7 +549,7 @@ impl Model {
                     .max_sets(1)
                     .pool_sizes(&[vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                        descriptor_count: 1,
+                        descriptor_count: bindings.len() as u32,
                     }]),
                 None,
             )?;
@@ -539,6 +569,19 @@ impl Model {
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)])],
                 &[],
             );
+            if let Some(optics) = self.optics {
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.descriptor)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&[vk::DescriptorImageInfo::default()
+                            .sampler(optics.sampler)
+                            .image_view(optics.view)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)])],
+                    &[],
+                );
+            }
         }
         Ok(())
     }
@@ -547,7 +590,11 @@ impl Model {
         unsafe {
             let d = &self.gpu.device;
             for source in [
-                include_bytes!(concat!(env!("OUT_DIR"), "/controller.vert.spv")).as_slice(),
+                if self.optics.is_some() {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/controller.direct.spv")).as_slice()
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/controller.vert.spv")).as_slice()
+                },
                 include_bytes!(concat!(env!("OUT_DIR"), "/controller.frag.spv")).as_slice(),
             ] {
                 let code = ash::util::read_spv(&mut Cursor::new(source))?;
@@ -609,14 +656,12 @@ impl Model {
                 .depth_test_enable(true)
                 .depth_write_enable(true)
                 .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
-            let attachments = [vk::PipelineColorBlendAttachmentState::default()
+            let attachment = vk::PipelineColorBlendAttachmentState::default()
                 .blend_enable(true)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
                 .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
             let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
             let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
             self.layout = d.create_pipeline_layout(
@@ -637,25 +682,37 @@ impl Model {
                 .rasterization_state(&raster)
                 .multisample_state(&multi)
                 .depth_stencil_state(&depth)
-                .color_blend_state(&blend)
                 .dynamic_state(&dynamic)
                 .layout(self.layout)
                 .render_pass(pass);
-            self.pipeline =
-                match d.create_graphics_pipelines(vk::PipelineCache::null(), &[create], None) {
-                    Ok(p) => p[0],
+            let masks: &[vk::ColorComponentFlags] = if self.optics.is_some() {
+                &[
+                    vk::ColorComponentFlags::R,
+                    vk::ColorComponentFlags::G,
+                    vk::ColorComponentFlags::B,
+                ]
+            } else {
+                &[vk::ColorComponentFlags::RGBA]
+            };
+            for (channel, mask) in masks.iter().enumerate() {
+                let channels = [attachment.color_write_mask(*mask)];
+                let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&channels);
+                let model = create.color_blend_state(&blend);
+                let beam_depth = depth.depth_write_enable(false);
+                let beam = model.depth_stencil_state(&beam_depth);
+                match d.create_graphics_pipelines(vk::PipelineCache::null(), &[model, beam], None) {
+                    Ok(p) => {
+                        self.pipeline[channel] = p[0];
+                        self.beam_pipeline[channel] = p[1];
+                    }
                     Err((partial, error)) => {
                         for p in partial {
                             d.destroy_pipeline(p, None);
                         }
                         return Err(error.into());
                     }
-                };
-            let beam_depth = depth.depth_write_enable(false);
-            let beam_create = create.depth_stencil_state(&beam_depth);
-            self.beam_pipeline = d
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[beam_create], None)
-                .map_err(|(_, e)| e)?[0];
+                }
+            }
         }
         Ok(())
     }
@@ -685,14 +742,30 @@ impl Model {
         beams: bool,
     ) {
         unsafe {
+            self.draw_channel(cmd, view, grip, aim, selected, feedback, beams, 0);
+        }
+    }
+
+    pub unsafe fn draw_channel(
+        &self,
+        cmd: vk::CommandBuffer,
+        view: &xr::View,
+        grip: Option<xr::Posef>,
+        aim: Option<xr::Posef>,
+        selected: bool,
+        feedback: Option<&spatial::RayFeedback>,
+        beams: bool,
+        slice: usize,
+    ) {
+        unsafe {
             let d = &self.gpu.device;
             d.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
                 if beams {
-                    self.beam_pipeline
+                    self.beam_pipeline[slice % 3]
                 } else {
-                    self.pipeline
+                    self.pipeline[slice % 3]
                 },
             );
             d.cmd_bind_descriptor_sets(
@@ -731,7 +804,7 @@ impl Model {
                     p.x,
                     p.y,
                     p.z,
-                    0.,
+                    slice as f32,
                     mq.x,
                     mq.y,
                     mq.z,
@@ -771,11 +844,11 @@ impl Model {
                     cmd,
                     match mode {
                         0 => self.count,
-                        1 => 12,
+                        1 => BEAM_VERTICES,
                         _ => 6,
                     },
                     1,
-                    if mode == 2 { 12 } else { 0 },
+                    if mode == 2 { BEAM_VERTICES } else { 0 },
                     0,
                 );
             }
@@ -792,8 +865,9 @@ impl Drop for Model {
             let d = &self.gpu.device;
             // Also covers an interrupted upload before the model becomes visible.
             let _ = d.device_wait_idle();
-            d.destroy_pipeline(self.pipeline, None);
-            d.destroy_pipeline(self.beam_pipeline, None);
+            for p in self.pipeline.into_iter().chain(self.beam_pipeline) {
+                d.destroy_pipeline(p, None);
+            }
             d.destroy_pipeline_layout(self.layout, None);
             for module in self.modules.drain(..) {
                 d.destroy_shader_module(module, None);
@@ -815,11 +889,20 @@ pub fn load_models(
     pass: vk::RenderPass,
     meshes: &mut [MeshCache; 2],
 ) -> Result<[Model; 2]> {
+    load_models_for_target(gpu, pass, meshes, None)
+}
+
+pub fn load_models_for_target(
+    gpu: Rc<Gpu>,
+    pass: vk::RenderPass,
+    meshes: &mut [MeshCache; 2],
+    optics: Option<DirectOptics>,
+) -> Result<[Model; 2]> {
     let directory = std::env::var_os("XR_CONTROLLER_MODEL_DIR").map(std::path::PathBuf::from);
     let load = |hand: &str, cache: &mut MeshCache| match &directory {
-        Some(dir) => Model::load(Rc::clone(&gpu), pass, &dir.join(hand), cache)
+        Some(dir) => Model::load(Rc::clone(&gpu), pass, &dir.join(hand), cache, optics)
             .with_context(|| format!("load {hand} controller model")),
-        None => Model::generic_controller(Rc::clone(&gpu), pass),
+        None => Model::generic_controller(Rc::clone(&gpu), pass, optics),
     };
     let [left, right] = meshes;
     Ok([load("left", left)?, load("right", right)?])
