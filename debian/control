@@ -1,0 +1,14 @@
+Source: xr-input-avatars
+Section: rust
+Priority: optional
+Maintainer: openKylin XR SIG <xr@lists.openkylin.top>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: librust-xr-input-avatars-dev
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}, librust-hyperspace-scene-dev, librust-vultra-gpu-dev
+Description: Rust source for Vultra tracked input models and shaders
+ Installs the Cargo manifest and sources for offline Lumen SDK builds.

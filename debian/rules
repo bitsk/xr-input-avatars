@@ -1,0 +1,8 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_install:
+	dh_install
+	sed -i -e 's@"../hyperspace-wm/hyperspace-scene"@"../hyperspace-scene-1.0.0"@' -e 's@"../vultra-compositor/vultra-gpu"@"../vultra-gpu-1.0.0"@' debian/librust-xr-input-avatars-dev/usr/share/cargo/registry/xr-input-avatars-1.0.0/Cargo.toml
