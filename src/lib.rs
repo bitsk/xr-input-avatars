@@ -7,6 +7,7 @@ use hyperspace_scene::spatial;
 use openxr as xr;
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     io::{BufReader, Cursor},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -17,6 +18,26 @@ use vultra_gpu::{Buffer, Gpu};
 #[derive(Deserialize)]
 struct Mesh {
     vertices: Vec<[f32; 8]>,
+}
+
+// Preserve triangle order, UV seams and authored normals bit-for-bit. Limit
+// lookup memory for large custom models while keeping neighbouring triangles
+// in the same post-transform cache.
+fn indexed_triangles(vertices: &[[f32; 8]]) -> Option<(Vec<[f32; 8]>, Vec<u32>)> {
+    let mut unique = Vec::new();
+    let mut indices = Vec::with_capacity(vertices.len());
+    let mut chunk = HashMap::new();
+    for triangles in vertices.chunks(12_288) {
+        chunk.clear();
+        for &vertex in triangles {
+            let index = chunk.entry(vertex.map(f32::to_bits)).or_insert_with(|| {
+                unique.push(vertex);
+                (unique.len() - 1) as u32
+            });
+            indices.push(*index);
+        }
+    }
+    (unique.len() * 8 + indices.len() < vertices.len() * 8).then_some((unique, indices))
 }
 
 #[derive(Default)]
@@ -122,6 +143,8 @@ const BEAM_VERTICES: u32 = 12 * BEAM_SEGMENTS;
 pub struct Model {
     gpu: Rc<Gpu>,
     vertices: Option<Buffer>,
+    indices: Option<Buffer>,
+    radius_m: f32,
     beam: Option<Buffer>,
     count: u32,
     image: vk::Image,
@@ -203,6 +226,8 @@ impl Model {
         let mut m = Self {
             gpu,
             vertices: None,
+            indices: None,
+            radius_m: vertices.iter().map(|v| v[0].hypot(v[1]).hypot(v[2])).fold(0., f32::max),
             beam: None,
             count: vertices.len() as u32,
             image: vk::Image::null(),
@@ -223,12 +248,25 @@ impl Model {
             source_rotation,
             source_binding_present,
         };
+        let indexed = optics.and_then(|_| indexed_triangles(vertices));
+        let upload = if let Some((unique, indices)) = &indexed {
+            let ib = Buffer::host(
+                m.gpu.clone(),
+                (indices.len() * 4) as u64,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            ib.write(bytes(indices))?;
+            m.indices = Some(ib);
+            unique.as_slice()
+        } else {
+            vertices
+        };
         let buffer = Buffer::host(
             m.gpu.clone(),
-            (vertices.len() * 32) as u64,
+            (upload.len() * 32) as u64,
             vk::BufferUsageFlags::VERTEX_BUFFER,
         )?;
-        buffer.write(bytes(vertices))?;
+        buffer.write(bytes(upload))?;
         m.vertices = Some(buffer);
         // Two crossing thin surfaces keep the beam visible from either eye.
         let mut beam: Vec<[f32; 8]> = Vec::new();
@@ -717,6 +755,11 @@ impl Model {
         Ok(())
     }
 
+    /// Origin-centred bound for the complete static controller artwork.
+    pub fn radius_m(&self) -> f32 {
+        self.radius_m
+    }
+
     /// The native source binding rotates only the artwork. The tracked origin
     /// and the independently validated aim action remain untouched.
     pub fn model_pose(&self, mut grip: xr::Posef) -> xr::Posef {
@@ -840,6 +883,11 @@ impl Model {
                 }
                 .unwrap();
                 d.cmd_bind_vertex_buffers(cmd, 0, &[buffer.handle], &[0]);
+                if let Some(indices) = self.indices.as_ref().filter(|_| mode == 0) {
+                    d.cmd_bind_index_buffer(cmd, indices.handle, 0, vk::IndexType::UINT32);
+                    d.cmd_draw_indexed(cmd, self.count, 1, 0, 0, 0);
+                    continue;
+                }
                 d.cmd_draw(
                     cmd,
                     match mode {
@@ -911,6 +959,22 @@ pub fn load_models_for_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexing_preserves_texcoord_and_normal_seams_and_winding() {
+        let a = [0.; 8];
+        let mut b = a;
+        let mut c = a;
+        let mut seam = a;
+        b[0] = 1.;
+        c[1] = 1.;
+        seam[6] = 1.;
+        let input = [a, b, c, c, b, seam, a, b, c];
+        let (vertices, indices) = indexed_triangles(&input).unwrap();
+        assert_eq!(vertices.len(), 4);
+        let expanded: Vec<_> = indices.iter().map(|&i| vertices[i as usize]).collect();
+        assert_eq!(expanded, input);
+    }
 
     #[test]
     fn mesh_cache_reuses_valid_vertices_and_reloads_replaced_artwork() -> Result<()> {

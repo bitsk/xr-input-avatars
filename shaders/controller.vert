@@ -40,9 +40,11 @@ void main(){
  vec2 native=textureLod(inverse_optics,vec2(safe_uv.x,(safe_uv.y+view.origin.w)/6.),0.).rg;
  // Extrapolate across the calibrated boundary for triangles crossing the FOV.
  vec2 delta=uv_eye-safe_uv;
- vec2 dx=textureLod(inverse_optics,vec2((safe_uv.x<.5?safe_uv.x+1./dim:safe_uv.x-1./dim),(safe_uv.y+view.origin.w)/6.),0.).rg-native;
- vec2 dy=textureLod(inverse_optics,vec2(safe_uv.x,((safe_uv.y<.5?safe_uv.y+1./dim:safe_uv.y-1./dim)+view.origin.w)/6.),0.).rg-native;
- native+=dim*(delta.x*(safe_uv.x<.5?dx:-dx)+delta.y*(safe_uv.y<.5?dy:-dy));
+ if(any(notEqual(delta,vec2(0.)))) {
+  vec2 dx=textureLod(inverse_optics,vec2((safe_uv.x<.5?safe_uv.x+1./dim:safe_uv.x-1./dim),(safe_uv.y+view.origin.w)/6.),0.).rg-native;
+  vec2 dy=textureLod(inverse_optics,vec2(safe_uv.x,((safe_uv.y<.5?safe_uv.y+1./dim:safe_uv.y-1./dim)+view.origin.w)/6.),0.).rg-native;
+  native+=dim*(delta.x*(safe_uv.x<.5?dx:-dx)+delta.y*(safe_uv.y<.5?dy:-dy));
+ }
  x=2.*native.x-1.; y=2.*native.y-1.;
 #endif
  gl_Position=vec4(x*depth,y*depth,(100./99.95)*depth-(5./99.95),depth);
